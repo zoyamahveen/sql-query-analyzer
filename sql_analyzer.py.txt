@@ -1,0 +1,511 @@
+import tkinter as tk
+from tkinter import font as tkfont, messagebox, filedialog
+import datetime
+import re
+
+# ─── Color Palette ────────────────────────────────────────────────────────────
+BG_MAIN      = "#0d1117"
+BG_PANEL     = "#161b22"
+BG_INPUT     = "#0d1117"
+BG_RESULT    = "#161b22"
+BORDER       = "#30363d"
+ACCENT_GREEN = "#39d353"
+ACCENT_BLUE  = "#58a6ff"
+ACCENT_RED   = "#f85149"
+ACCENT_AMBER = "#d29922"
+ACCENT_PURPLE= "#bc8cff"
+TEXT_PRIMARY = "#e6edf3"
+TEXT_MUTED   = "#8b949e"
+BTN_ANALYZE  = "#238636"
+BTN_CLEAR    = "#da3633"
+BTN_COPY     = "#1f6feb"
+BTN_EXPORT   = "#6e40c9"
+BTN_HISTORY  = "#388bfd"
+
+# ─── SQL Keywords for Highlighting ────────────────────────────────────────────
+SQL_KEYWORDS   = ["SELECT","FROM","WHERE","INSERT","INTO","VALUES","UPDATE","SET",
+                   "DELETE","CREATE","TABLE","ALTER","DROP","TRUNCATE","JOIN",
+                   "INNER","LEFT","RIGHT","FULL","ON","AND","OR","NOT","NULL",
+                   "PRIMARY","KEY","FOREIGN","REFERENCES","INDEX","DISTINCT",
+                   "ORDER","BY","GROUP","HAVING","LIMIT","OFFSET","AS","UNION",
+                   "ALL","IN","BETWEEN","LIKE","IS","EXISTS","CASE","WHEN",
+                   "THEN","ELSE","END","COUNT","SUM","AVG","MIN","MAX"]
+SQL_FUNCTIONS  = ["COUNT","SUM","AVG","MIN","MAX","COALESCE","IFNULL","NOW",
+                  "DATE","UPPER","LOWER","LENGTH","TRIM","SUBSTR","REPLACE",
+                  "CAST","CONVERT","ROUND","FLOOR","CEIL","ABS","MOD"]
+SQL_TYPES      = ["INT","INTEGER","VARCHAR","TEXT","CHAR","FLOAT","DOUBLE",
+                  "DECIMAL","BOOLEAN","BOOL","DATE","DATETIME","TIMESTAMP",
+                  "BLOB","BIGINT","SMALLINT","TINYINT","MEDIUMINT","LONGTEXT",
+                  "ENUM","SET"]
+
+query_history = []
+
+# ─── Analysis Logic ───────────────────────────────────────────────────────────
+def analyze_query():
+    query = text_input.get("1.0", tk.END).strip()
+    if not query or query == PLACEHOLDER.strip():
+        messagebox.showwarning("Input Needed", "Please enter a real SQL query.")
+        return
+
+    query_upper = query.upper()
+
+    # Detect type
+    type_map = ["SELECT","INSERT","UPDATE","DELETE","CREATE","ALTER","DROP","TRUNCATE"]
+    qtype = next((t for t in type_map if query_upper.startswith(t)), "UNKNOWN")
+
+    # ── Validation ──
+    errors = []
+    warnings = []
+
+    if not query.strip().endswith(";"):
+        errors.append("Query must end with a semicolon (;)")
+    if qtype == "SELECT" and "FROM" not in query_upper:
+        errors.append("SELECT query is missing FROM clause")
+    if qtype == "INSERT" and "VALUES" not in query_upper and "SELECT" not in query_upper:
+        errors.append("INSERT query is missing VALUES or SELECT clause")
+    if qtype == "UPDATE" and "SET" not in query_upper:
+        errors.append("UPDATE query is missing SET clause")
+    if qtype == "DELETE" and "FROM" not in query_upper:
+        errors.append("DELETE query is missing FROM clause")
+    if qtype == "CREATE" and "TABLE" not in query_upper and "INDEX" not in query_upper:
+        warnings.append("CREATE without TABLE or INDEX — verify syntax")
+    if "'" in query and query.count("'") % 2 != 0:
+        errors.append("Unmatched single quote detected")
+    if query.count("(") != query.count(")"):
+        errors.append(f"Unbalanced parentheses: {query.count('(')} open, {query.count(')')} close")
+
+    valid = len(errors) == 0
+
+    # ── Suggestions ──
+    suggestions = []
+    if "SELECT *" in query_upper:
+        suggestions.append("🔍 Avoid SELECT * — specify column names for better performance")
+    if qtype in ("SELECT","DELETE","UPDATE") and "WHERE" not in query_upper:
+        suggestions.append("⚠️  No WHERE clause — this will affect ALL rows")
+    if "LIMIT" not in query_upper and qtype == "SELECT":
+        suggestions.append("📄 Add LIMIT to avoid fetching too many rows")
+    if "JOIN" in query_upper and "ON" not in query_upper:
+        suggestions.append("🔗 JOIN detected without ON condition — possible cartesian product")
+    if " OR " in query_upper and "INDEX" not in query_upper:
+        suggestions.append("⚡ OR conditions can prevent index usage — consider UNION")
+    if "LIKE '%%" in query_upper or "LIKE '%" in query_upper:
+        suggestions.append("🐢 Leading wildcard in LIKE disables index scans")
+    if "NOT IN" in query_upper:
+        suggestions.append("💡 NOT IN with NULL values may return unexpected results")
+    if "DISTINCT" in query_upper:
+        suggestions.append("🔄 DISTINCT can be slow on large datasets — ensure indexes exist")
+
+    # ── Complexity Score ──
+    score = 0
+    score += query_upper.count("JOIN") * 2
+    score += query_upper.count("SUBQUERY") * 3
+    score += 1 if "WHERE" in query_upper else 0
+    score += 1 if "GROUP BY" in query_upper else 0
+    score += 1 if "HAVING" in query_upper else 0
+    score += 1 if "ORDER BY" in query_upper else 0
+    subquery_count = max(0, len(re.findall(r'\bSELECT\b', query_upper)) - 1)
+    score += subquery_count * 3
+    score += 1 if "UNION" in query_upper else 0
+
+    if score == 0:   complexity, comp_color = "Simple 🟢",     ACCENT_GREEN
+    elif score <= 3: complexity, comp_color = "Moderate 🟡",   ACCENT_AMBER
+    elif score <= 6: complexity, comp_color = "Complex 🟠",    "#e3702a"
+    else:            complexity, comp_color = "Very Complex 🔴", ACCENT_RED
+
+    # ── Display Results ──
+    result_text.config(state=tk.NORMAL)
+    result_text.delete("1.0", tk.END)
+
+    timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+
+    _rinsert(f"╔══ Analysis Report ── {timestamp} ══╗\n\n", "header")
+    _rinsert(f"  Query Type   :  ", "label"); _rinsert(f"{qtype}\n", "value_blue")
+    _rinsert(f"  Status       :  ", "label")
+    if valid:
+        _rinsert("✅  VALID\n", "valid")
+    else:
+        _rinsert("❌  INVALID\n", "invalid")
+    _rinsert(f"  Complexity   :  ", "label"); _rinsert(f"{complexity}\n", "value_blue")
+    _rinsert(f"  Score        :  {score} pts\n\n", "label")
+
+    if errors:
+        _rinsert("── Errors ─────────────────────────────\n", "section_red")
+        for e in errors:
+            _rinsert(f"  ✗  {e}\n", "error_msg")
+        _rinsert("\n", "label")
+
+    if warnings:
+        _rinsert("── Warnings ────────────────────────────\n", "section_amber")
+        for w in warnings:
+            _rinsert(f"  ⚠  {w}\n", "warn_msg")
+        _rinsert("\n", "label")
+
+    if suggestions:
+        _rinsert("── Suggestions ─────────────────────────\n", "section_blue")
+        for s in suggestions:
+            _rinsert(f"  {s}\n", "suggestion")
+        _rinsert("\n", "label")
+    else:
+        _rinsert("── Suggestions ─────────────────────────\n", "section_blue")
+        _rinsert("  ✨  Looks great! No suggestions.\n\n", "valid")
+
+    _rinsert("╚══════════════════════════════════════╝\n", "header")
+
+    result_text.config(state=tk.DISABLED)
+
+    # ── History ──
+    entry = {"time": timestamp, "type": qtype, "valid": valid, "query": query, "display": query[:60]}
+    query_history.insert(0, entry)
+    if len(query_history) > 7:
+        query_history.pop()
+    refresh_history()
+
+    # ── Status bar ──
+    status_var.set(f"✅ Analysis complete — {qtype} query  |  {timestamp}")
+    apply_highlighting()
+
+
+def _rinsert(text, tag):
+    result_text.insert(tk.END, text, tag)
+
+
+def apply_highlighting():
+    """Apply syntax highlighting to input box."""
+    text_input.tag_remove("keyword", "1.0", tk.END)
+    text_input.tag_remove("function", "1.0", tk.END)
+    text_input.tag_remove("datatype", "1.0", tk.END)
+    text_input.tag_remove("string", "1.0", tk.END)
+    text_input.tag_remove("comment", "1.0", tk.END)
+    text_input.tag_remove("number", "1.0", tk.END)
+
+    content = text_input.get("1.0", tk.END)
+
+    def tag_pattern(pattern, tag, flags=re.IGNORECASE):
+        for m in re.finditer(pattern, content):
+            start = f"1.0+{m.start()}c"
+            end   = f"1.0+{m.end()}c"
+            text_input.tag_add(tag, start, end)
+
+    # Keywords
+    kw_pattern = r'\b(' + '|'.join(SQL_KEYWORDS) + r')\b'
+    tag_pattern(kw_pattern, "keyword")
+
+    # Functions
+    fn_pattern = r'\b(' + '|'.join(SQL_FUNCTIONS) + r')\s*(?=\()'
+    tag_pattern(fn_pattern, "function")
+
+    # Data types
+    dt_pattern = r'\b(' + '|'.join(SQL_TYPES) + r')\b'
+    tag_pattern(dt_pattern, "datatype")
+
+    # Strings
+    tag_pattern(r"'[^']*'", "string")
+
+    # Numbers
+    tag_pattern(r'\b\d+(\.\d+)?\b', "number")
+
+    # Comments
+    tag_pattern(r'--[^\n]*', "comment")
+    tag_pattern(r'/\*.*?\*/', "comment", flags=re.DOTALL | re.IGNORECASE)
+
+
+def clear_text():
+    text_input.delete("1.0", tk.END)
+    result_text.config(state=tk.NORMAL)
+    result_text.delete("1.0", tk.END)
+    result_text.config(state=tk.DISABLED)
+    status_var.set("Ready — Paste your SQL query and click Analyze")
+    line_label.config(text="Ln 1  Col 1")
+
+
+def copy_results():
+    content = result_text.get("1.0", tk.END).strip()
+    if content:
+        root.clipboard_clear()
+        root.clipboard_append(content)
+        status_var.set("📋 Results copied to clipboard!")
+    else:
+        messagebox.showinfo("Nothing to Copy", "Run an analysis first.")
+
+
+def export_results():
+    content = result_text.get("1.0", tk.END).strip()
+    if not content:
+        messagebox.showinfo("Nothing to Export", "Run an analysis first.")
+        return
+    path = filedialog.asksaveasfilename(
+        defaultextension=".txt",
+        filetypes=[("Text Files", "*.txt"), ("All Files", "*.*")],
+        title="Export Analysis Report"
+    )
+    if path:
+        with open(path, "w") as f:
+            f.write("SQL Query Analyzer — Export\n")
+            f.write("=" * 50 + "\n")
+            f.write(f"Exported: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+            f.write("Query:\n")
+            f.write(text_input.get("1.0", tk.END).strip() + "\n\n")
+            f.write("Analysis:\n")
+            f.write(content)
+        status_var.set(f"💾 Exported to {path.split('/')[-1]}")
+
+
+def refresh_history():
+    history_listbox.delete(0, tk.END)
+    for h in query_history:
+        icon = "✅" if h["valid"] else "❌"
+        history_listbox.insert(tk.END, f" {icon} [{h['time']}] {h['type']} — {h['display']}…")
+
+
+def load_from_history(event):
+    sel = history_listbox.curselection()
+    if sel:
+        idx = sel[0]
+        q = query_history[idx]["query"]        
+        text_input.delete("1.0", tk.END) 
+        text_input.insert(tk.END, q)
+        apply_highlighting()
+
+
+def update_cursor_pos(event=None):
+    pos = text_input.index(tk.INSERT)
+    ln, col = pos.split(".")
+    line_label.config(text=f"Ln {ln}  Col {int(col)+1}")
+    root.after(100, apply_highlighting) 
+
+
+def on_key(event=None):
+    update_cursor_pos()
+
+
+# ─── Window Setup ─────────────────────────────────────────────────────────────
+root = tk.Tk()
+root.title("SQL Query Analyzer  ·  Pro Edition")
+root.geometry("950x720")
+root.minsize(800, 620)
+root.configure(bg=BG_MAIN)
+
+try:
+    root.iconbitmap("")
+except:
+    pass
+
+# ─── Fonts ────────────────────────────────────────────────────────────────────
+FONT_TITLE   = tkfont.Font(family="Consolas", size=17, weight="bold")
+FONT_MONO    = tkfont.Font(family="Consolas", size=11)
+FONT_RESULT  = tkfont.Font(family="Consolas", size=10)
+FONT_LABEL   = tkfont.Font(family="Consolas", size=9)
+FONT_BTN     = tkfont.Font(family="Consolas", size=10, weight="bold")
+FONT_SECTION = tkfont.Font(family="Consolas", size=10, weight="bold")
+FONT_STATUS  = tkfont.Font(family="Consolas", size=9)
+
+# ─── Top Bar ──────────────────────────────────────────────────────────────────
+topbar = tk.Frame(root, bg=BG_PANEL, height=56, bd=0)
+topbar.pack(fill=tk.X, side=tk.TOP)
+topbar.pack_propagate(False)
+
+tk.Label(topbar, text="⬡  SQL Query Analyzer",
+         font=FONT_TITLE, bg=BG_PANEL, fg=ACCENT_BLUE).pack(side=tk.LEFT, padx=20, pady=12)
+tk.Label(topbar, text="Pro Edition  v2.0",
+         font=FONT_LABEL, bg=BG_PANEL, fg=TEXT_MUTED).pack(side=tk.LEFT, pady=18)
+
+# ─── Main Layout ──────────────────────────────────────────────────────────────
+main_frame = tk.Frame(root, bg=BG_MAIN)
+main_frame.pack(fill=tk.BOTH, expand=True, padx=0, pady=0)
+
+# Left Panel
+left = tk.Frame(main_frame, bg=BG_MAIN)
+left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(16,8), pady=12)
+
+# Right Panel (history)
+right = tk.Frame(main_frame, bg=BG_PANEL, width=230, bd=0)
+right.pack(side=tk.RIGHT, fill=tk.Y, padx=(0,14), pady=12)
+right.pack_propagate(False)
+
+# ─── Input Section ────────────────────────────────────────────────────────────
+input_header = tk.Frame(left, bg=BG_MAIN)
+input_header.pack(fill=tk.X, pady=(0,4))
+tk.Label(input_header, text="SQL Input", font=FONT_SECTION,
+         bg=BG_MAIN, fg=ACCENT_BLUE).pack(side=tk.LEFT)
+line_label = tk.Label(input_header, text="Ln 1  Col 1", font=FONT_LABEL,
+                       bg=BG_MAIN, fg=TEXT_MUTED)
+line_label.pack(side=tk.RIGHT)
+
+# Input frame with border
+input_border = tk.Frame(left, bg=BORDER, bd=0)
+input_border.pack(fill=tk.X, pady=(0,8))
+
+text_input = tk.Text(
+    input_border, height=10, font=FONT_MONO,
+    bg=BG_INPUT, fg=TEXT_PRIMARY, insertbackground=ACCENT_BLUE,
+    selectbackground="#1f3a5f", selectforeground=TEXT_PRIMARY,
+    bd=0, padx=12, pady=10, wrap=tk.NONE,
+    relief=tk.FLAT, highlightthickness=1,
+    highlightbackground=BORDER, highlightcolor=ACCENT_BLUE
+)
+text_input.pack(fill=tk.X, padx=1, pady=1)
+text_input.bind("<KeyRelease>", on_key)
+text_input.bind("<ButtonRelease>", update_cursor_pos)
+
+# Insert placeholder
+PLACEHOLDER = "-- Enter your SQL query here...\nSELECT id, name FROM users WHERE active = 1 LIMIT 10;"
+text_input.insert("1.0", PLACEHOLDER)
+text_input.config(fg=TEXT_MUTED)
+
+def on_focus_in(event):
+    if text_input.get("1.0", tk.END).strip() == PLACEHOLDER.strip():
+        text_input.delete("1.0", tk.END)
+        text_input.config(fg=TEXT_PRIMARY)
+
+def on_focus_out(event):
+    if not text_input.get("1.0", tk.END).strip():
+        text_input.insert("1.0", PLACEHOLDER)
+        text_input.config(fg=TEXT_MUTED)
+
+text_input.bind("<FocusIn>", on_focus_in)
+text_input.bind("<FocusOut>", on_focus_out)
+
+# ─── Buttons ──────────────────────────────────────────────────────────────────
+btn_frame = tk.Frame(left, bg=BG_MAIN)
+btn_frame.pack(fill=tk.X, pady=(0,10))
+
+def make_btn(parent, text, cmd, color, hover_color, width=16):
+    btn = tk.Button(
+        parent, text=text, command=cmd,
+        bg=color, fg="white", font=FONT_BTN,
+        relief=tk.FLAT, cursor="hand2", bd=0,
+        padx=10, pady=7, width=width,
+        activebackground=hover_color, activeforeground="white"
+    )
+    btn.pack(side=tk.LEFT, padx=(0,8))
+
+    def on_enter(e): btn.config(bg=hover_color)
+    def on_leave(e): btn.config(bg=color)
+    btn.bind("<Enter>", on_enter)
+    btn.bind("<Leave>", on_leave)
+    return btn
+
+make_btn(btn_frame, "▶  Analyze",    analyze_query, BTN_ANALYZE, "#2ea043")
+make_btn(btn_frame, "⊘  Clear",      clear_text,    BTN_CLEAR,   "#b91c1c", width=12)
+make_btn(btn_frame, "⎘  Copy",       copy_results,  BTN_COPY,    "#1a56db", width=12)
+make_btn(btn_frame, "↓  Export",     export_results, BTN_EXPORT,  "#5a31b5", width=12)
+
+# Keyboard shortcut hint
+tk.Label(left, text="Tip: Paste multi-line queries freely — syntax highlights automatically",
+         font=FONT_LABEL, bg=BG_MAIN, fg=TEXT_MUTED).pack(anchor=tk.W, pady=(0,6))
+
+# ─── Result Section ───────────────────────────────────────────────────────────
+tk.Label(left, text="Analysis Output", font=FONT_SECTION,
+         bg=BG_MAIN, fg=ACCENT_BLUE).pack(anchor=tk.W, pady=(0,4))
+
+result_border = tk.Frame(left, bg=BORDER)
+result_border.pack(fill=tk.BOTH, expand=True, pady=(0,6))
+
+result_text = tk.Text(
+    result_border, font=FONT_RESULT,
+    bg=BG_RESULT, fg=TEXT_PRIMARY,
+    bd=0, padx=12, pady=10, wrap=tk.WORD,
+    relief=tk.FLAT, state=tk.DISABLED,
+    highlightthickness=1,
+    highlightbackground=BORDER, highlightcolor=ACCENT_BLUE,
+    selectbackground="#1f3a5f"
+)
+result_scroll = tk.Scrollbar(result_border, command=result_text.yview, bg=BG_PANEL)
+result_text.configure(yscrollcommand=result_scroll.set)
+result_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+result_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=1, pady=1)
+
+# ── Result Tags ──
+result_text.tag_configure("header",      foreground=ACCENT_BLUE,   font=FONT_SECTION)
+result_text.tag_configure("label",       foreground=TEXT_MUTED,    font=FONT_RESULT)
+result_text.tag_configure("value_blue",  foreground=ACCENT_BLUE,   font=FONT_RESULT)
+result_text.tag_configure("valid",       foreground=ACCENT_GREEN,  font=FONT_RESULT)
+result_text.tag_configure("invalid",     foreground=ACCENT_RED,    font=FONT_RESULT)
+result_text.tag_configure("error_msg",   foreground=ACCENT_RED,    font=FONT_RESULT)
+result_text.tag_configure("warn_msg",    foreground=ACCENT_AMBER,  font=FONT_RESULT)
+result_text.tag_configure("suggestion",  foreground=TEXT_PRIMARY,  font=FONT_RESULT)
+result_text.tag_configure("section_red",   foreground=ACCENT_RED,    font=FONT_SECTION)
+result_text.tag_configure("section_blue",  foreground=ACCENT_BLUE,   font=FONT_SECTION)
+result_text.tag_configure("section_amber", foreground=ACCENT_AMBER,  font=FONT_SECTION)
+
+# ── Input Highlight Tags ──
+text_input.tag_configure("keyword",  foreground="#ff7b72")
+text_input.tag_configure("function", foreground="#d2a8ff")
+text_input.tag_configure("datatype", foreground="#79c0ff")
+text_input.tag_configure("string",   foreground="#a5d6ff")
+text_input.tag_configure("number",   foreground="#f2cc60")
+text_input.tag_configure("comment",  foreground="#8b949e", font=tkfont.Font(family="Consolas", size=11, slant="italic"))
+
+# ─── Right Panel — History ────────────────────────────────────────────────────
+tk.Label(right, text="Query History", font=FONT_SECTION,
+         bg=BG_PANEL, fg=ACCENT_PURPLE).pack(anchor=tk.W, padx=10, pady=(12,4))
+tk.Label(right, text="Last 7 queries", font=FONT_LABEL,
+         bg=BG_PANEL, fg=TEXT_MUTED).pack(anchor=tk.W, padx=10)
+
+history_frame = tk.Frame(right, bg=BORDER)
+history_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+
+history_listbox = tk.Listbox(
+    history_frame,
+    bg=BG_MAIN, fg=TEXT_PRIMARY,
+    font=tkfont.Font(family="Consolas", size=8),
+    selectbackground="#1f3a5f", selectforeground=TEXT_PRIMARY,
+    bd=0, relief=tk.FLAT, highlightthickness=0,
+    activestyle="none"
+)
+history_scroll = tk.Scrollbar(history_frame, command=history_listbox.yview, bg=BG_PANEL)
+history_listbox.configure(yscrollcommand=history_scroll.set)
+history_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+history_listbox.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
+history_listbox.bind("<<ListboxSelect>>", load_from_history)
+
+tk.Label(right, text="↩  Click to reload query", font=FONT_LABEL,
+         bg=BG_PANEL, fg=TEXT_MUTED).pack(anchor=tk.W, padx=10, pady=(0,10))
+
+# Quick-insert snippets
+tk.Label(right, text="Quick Snippets", font=FONT_SECTION,
+         bg=BG_PANEL, fg=ACCENT_AMBER).pack(anchor=tk.W, padx=10, pady=(8,4))
+
+snippets = [
+    ("SELECT template",  "SELECT col1, col2\nFROM table_name\nWHERE condition = 1\nLIMIT 10;"),
+    ("INSERT template",  "INSERT INTO table_name (col1, col2)\nVALUES ('val1', 'val2');"),
+    ("UPDATE template",  "UPDATE table_name\nSET col1 = 'value'\nWHERE id = 1;"),
+    ("DELETE template",  "DELETE FROM table_name\nWHERE id = 1;"),
+    ("JOIN template",    "SELECT a.id, b.name\nFROM table_a a\nINNER JOIN table_b b ON a.id = b.a_id\nWHERE a.active = 1;"),
+    ("CREATE TABLE",     "CREATE TABLE users (\n  id INT PRIMARY KEY,\n  name VARCHAR(100),\n  email TEXT\n);"),
+]
+
+snip_frame = tk.Frame(right, bg=BG_PANEL)
+snip_frame.pack(fill=tk.X, padx=8, pady=(0,10))
+
+for label, sql in snippets:
+    def insert_snippet(s=sql):
+        text_input.delete("1.0", tk.END)
+        text_input.config(fg=TEXT_PRIMARY)
+        text_input.insert("1.0", s)
+        apply_highlighting()
+
+    b = tk.Button(snip_frame, text=label, command=insert_snippet,
+                  bg="#21262d", fg=TEXT_PRIMARY, font=FONT_LABEL,
+                  relief=tk.FLAT, bd=0, padx=8, pady=4,
+                  cursor="hand2", anchor="w",
+                  activebackground="#30363d", activeforeground=TEXT_PRIMARY)
+    b.pack(fill=tk.X, pady=1)
+
+# ─── Status Bar ───────────────────────────────────────────────────────────────
+status_var = tk.StringVar(value="Ready — Paste your SQL query and click Analyze")
+status_bar = tk.Frame(root, bg=BG_PANEL, height=26)
+status_bar.pack(fill=tk.X, side=tk.BOTTOM)
+status_bar.pack_propagate(False)
+
+tk.Label(status_bar, textvariable=status_var, font=FONT_STATUS,
+         bg=BG_PANEL, fg=TEXT_MUTED, anchor="w").pack(side=tk.LEFT, padx=14, pady=4)
+tk.Label(status_bar, text="SQL Analyzer v2.0  ·  Python + Tkinter",
+         font=FONT_STATUS, bg=BG_PANEL, fg=TEXT_MUTED).pack(side=tk.RIGHT, padx=14)
+
+# ─── Keyboard Shortcut ──────────────────────────────────────────────────────── 
+root.bind("<Control-Return>", lambda e: analyze_query())
+root.bind("<Control-l>", lambda e: clear_text())
+
+# ─── Run ──────────────────────────────────────────────────────────────────────
+root.mainloop()  
